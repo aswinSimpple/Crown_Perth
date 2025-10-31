@@ -3,13 +3,13 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
-from typing import Tuple, Dict, Any
+from typing import Dict, Optional
 
 # =============================
-# Defaults (kept similar to Melbourne)
+# Defaults copied from Sydney logic (same values)
 # =============================
-PRODUCTIVITY_RATES_SQM_PER_HR = {
-    "General": 250,
+PRODUCTIVITY_RATES = {
+    "General": 250,     # sqm/hour
     "Toilet": 50,
     "Kitchen": 100,
     "Gaming": 200,
@@ -18,844 +18,818 @@ PRODUCTIVITY_RATES_SQM_PER_HR = {
     "Premium": 150,
     "Conference": 280,
     "Retail": 220,
-    "Elevator/Lift": 250,  # treat as small floor area (no unit counts available)
-    "Escalator": 200,
 }
 
-# Deep cleans are slower -> lower productivity (can be adjusted in UI later)
-DEEP_PRODUCTIVITY_RATES_SQM_PER_HR = {
-    k: max(v * 0.6, 10) for k, v in PRODUCTIVITY_RATES_SQM_PER_HR.items()
+SERVICE_LEVELS = {  # package service standards
+    "Basic": 0.8,
+    "Standard": 1.0,
+    "Premium": 1.2,
+    "Luxury": 1.5,
 }
 
-# Per-unit task time library (minutes per unit) used for fixture-density hybrid in Advanced mode
-TASK_TIMES_MIN = {
-    "toilet_cubicle": 5,
-    "urinal": 3,
-    "sink": 2,
-    "gaming_machine": 5,
-    "office_desk": 3,
+COMPLEXITY_FACTORS = {
+    "Low": 0.9,
+    "Medium": 1.0,
+    "High": 1.15,
+    "Very High": 1.3,
 }
 
-SERVICE_LEVELS = {"Basic": 0.8, "Standard": 1.0, "Premium": 1.2, "Luxury": 1.5}
-COMPLEXITY_FACTORS = {"Low": 0.9, "Medium": 1.0, "High": 1.15, "Very High": 1.3}
-
-# Day-of-week weights (edit to taste). Heavier Fri/Sat by default.
-DEFAULT_DAY_WEIGHTS = {
-    "Mon": 1.0,
-    "Tue": 1.0,
-    "Wed": 1.0,
-    "Thu": 1.1,
-    "Fri": 1.6,
-    "Sat": 1.6,
-    "Sun": 0.9,
-}
-
-# Shift split (percentage of each day). Keep PM heavier by default.
-DEFAULT_SHIFT_WEIGHTS = {
-    "Morning (06-14)": 0.35,
-    "Afternoon (14-22)": 0.45,
-    "Night (22-06)": 0.20,
+# Sydney Advanced defaults (fixture densities)
+SYD_DEFAULT_FIXTURE_DENSITY = {
+    "toilet_fixtures_per_100sqm": 10,   # toilets+urinals+sinks
+    "gaming_machines_per_100sqm": 7,
+    "desks_per_100sqm": 4,
 }
 
 # =============================
-# Helpers
+# Perth-specific extension: Clean Type handling
 # =============================
-SYD_EXPECTED_COLUMNS = [
-    "Package",
-    "Building",
-    "Level",
-    "Location",
-    "SQM",
-    "Minimum Standards Reference",
-    "Detailed Clean Frequency (# per week) Standard",
-    "NON-PEAK Freq (# per week) Standard",
-    "PEAK Freq (# per week) Standard",
-]
-
-COLUMN_ALIASES = {
-    "package": "package",
-    "building": "building",
-    "lvl": "level",
-    "level": "level",
-    "location": "location",
-    "sqm": "sqm",
-    "minimum standards reference": "min_standards_ref",
-    # detailed frequency variations
-    "detailed": "freq_detailed_raw",
-    "detailed clean frequency (# per week) standard": "freq_detailed_raw",
-    "detailed clean frequency (# per week)standard": "freq_detailed_raw",
-    # non-peak / peak variations
-    "non-peak freq (# per week) standard": "freq_nonpeak_per_wk",
-    "non peak freq (# per week) standard": "freq_nonpeak_per_wk",
-    "nonpeak freq (# per week) standard": "freq_nonpeak_per_wk",
-    "peak freq (# per week) standard": "freq_peak_per_wk",
+# If the dataset separates frequencies for Detailed & Maintenance, we compute both and sum.
+# If there is one frequency plus a CleanType column with values {Detailed, Maintenance}, we
+# apply multipliers per clean type.
+DEFAULT_CLEANTYPE_MULTIPLIERS = {
+    "Detailed": 1.25,      # +25% time vs base pass (thorough task list)
+    "Maintenance": 1.00,   # Same as Melbourne "normal" (no peak/non-peak boost)
 }
 
-AREA_KEYWORDS = [
-    ("Toilet", ["toilet", "washroom", "restroom", "bathroom", "wc"]),
-    ("Kitchen", ["kitchen", "food", "cafeteria", "restaurant"]),
-    ("Gaming", ["gaming", "casino", "slot", "tables"]),
-    ("Office", ["office", "admin", "meeting", "boardroom"]),
-    ("External", ["parking", "loading", "outdoor", "exterior", "external"]),
-    ("Premium", ["vip", "premium", "suite", "towers"]),
-    ("Conference", ["conference", "event", "exhibition", "ballroom"]),
-    ("Retail", ["retail", "shop", "store", "boutique"]),
-    ("Elevator/Lift", ["lift", "elevator"]),
-    ("Escalator", ["escalator"]),
-]
+SPECIAL_CONDITION_MULTIPLIERS = {
+    "high_traffic": 1.15,
+    "food_service": 1.20,
+    "medical_grade": 1.30,
+    "automated_equipment": 0.80,
+    "difficult_access": 1.10,
+    "green_cleaning": 1.05,
+}
 
+# =============================
+# Helper functions
+# =============================
 
-def clean_columns(df: pd.DataFrame) -> pd.DataFrame:
-    cols = df.columns.astype(str).str.strip()
-    cols = cols.str.replace("\r\n", " ", regex=False)
-    cols = cols.str.replace("\n", " ", regex=False)
-    cols = cols.str.replace("\r", " ", regex=False)
-    cols = cols.str.replace("  ", " ", regex=False)
-    df.columns = cols
-    return df
+def classify_area_type(location: str, package: str) -> str:
+    loc = str(location or "").lower()
+    pkg = str(package or "").lower()
 
-
-def map_columns(df: pd.DataFrame) -> pd.DataFrame:
-    mapping = {}
-    for c in df.columns:
-        key = c.lower().strip()
-        if key in COLUMN_ALIASES:
-            mapping[c] = COLUMN_ALIASES[key]
-        else:
-            # fuzzy contains matching
-            for k, v in COLUMN_ALIASES.items():
-                if k in key:
-                    mapping[c] = v
-                    break
-    df = df.rename(columns=mapping)
-    return df
-
-
-def classify_area_type(location: Any, package: Any) -> str:
-    loc = str(location).lower()
-    pkg = str(package).lower()
-    for area, keywords in AREA_KEYWORDS:
-        if area == "Premium" and ("towers" in pkg or any(w in loc for w in keywords)):
-            return area
-        if any(w in loc for w in keywords) or area.lower() in pkg:
-            return area
-    # fallback
+    if any(w in loc for w in ["toilet", "washroom", "restroom", "bathroom", "wc"]):
+        return "Toilet"
+    if any(w in loc for w in ["kitchen", "food", "cafeteria", "restaurant"]):
+        return "Kitchen"
+    if ("gaming" in pkg) or any(w in loc for w in ["gaming", "casino", "slot"]):
+        return "Gaming"
+    if any(w in loc for w in ["office", "admin", "meeting"]):
+        return "Office"
+    if ("external" in pkg) or any(w in loc for w in ["parking", "loading", "outdoor"]):
+        return "External"
+    if ("towers" in pkg) or any(w in loc for w in ["vip", "premium", "suite"]):
+        return "Premium"
+    if any(w in loc for w in ["conference", "event", "exhibition"]):
+        return "Conference"
+    if any(w in loc for w in ["retail", "shop", "store"]):
+        return "Retail"
     return "General"
 
 
-def parse_number(x) -> float:
-    if pd.isna(x):
-        return np.nan
-    try:
-        return float(str(x).strip())
-    except Exception:
-        return np.nan
+def frequency_adjusted_rate(base_rate: float, freq_per_week: float) -> float:
+    # same frequency efficiency curve as Sydney/Melbourne
+    if freq_per_week >= 35:      # 5+ times daily
+        return base_rate * 1.20
+    if freq_per_week >= 21:      # 3+ times daily
+        return base_rate * 1.15
+    if freq_per_week >= 14:      # 2+ times daily
+        return base_rate * 1.10
+    if freq_per_week >= 7:       # daily
+        return base_rate * 1.05
+    if freq_per_week <= 2:       # <= twice weekly
+        return base_rate * 0.85
+    return base_rate
 
 
-def parse_detailed_field(raw: Any) -> Tuple[float, float, str]:
-    """Return (freq_per_wk, minutes_per_clean_override, interpretation).
-    - If raw is numeric-like → frequency per week, no minutes override.
-    - If raw contains tokens like 'm', 'min', 'v' → treat as minutes per clean, default freq=1.
-    """
-    if raw is None or (isinstance(raw, float) and np.isnan(raw)):
-        return (0.0, np.nan, "empty")
-
-    s = str(raw).strip().lower()
-    # try pure numeric first
-    try:
-        val = float(s)
-        return (val, np.nan, "frequency_per_week")
-    except Exception:
-        pass
-
-    # look for minute-like tokens
-    if any(tok in s for tok in ["m", "min", "mins", "minute", "minutes", "v"]):
-        # extract first number
-        import re
-        m = re.search(r"([0-9]+(\.[0-9]+)?)", s)
-        if m:
-            mins = float(m.group(1))
-            return (1.0, mins, "minutes_per_clean")
-        else:
-            return (1.0, np.nan, "minutes_flag_no_number")
-
-    # fallback: nothing parsable
-    return (0.0, np.nan, "unparsed")
+def area_hours_per_clean(sqm: float, area_type: str, freq: float, apply_freq_efficiency: bool = True) -> float:
+    base_rate = PRODUCTIVITY_RATES.get(area_type, PRODUCTIVITY_RATES["General"])  # sqm/hour
+    adj_rate = frequency_adjusted_rate(base_rate, freq) if apply_freq_efficiency else base_rate
+    return (sqm / adj_rate) if adj_rate > 0 else 0.0
 
 
-def hours_per_clean_area(sqm: float, area_type: str, prod_rates: Dict[str, float]) -> float:
-    rate = prod_rates.get(area_type, prod_rates.get("General", 250))
-    if rate <= 0:
-        return 0.0
-    return float(sqm) / float(rate)
+def add_item_time(area_type: str, sqm: float, advanced: Dict) -> float:
+    """Return extra hours per clean from item counts (hybrid model used in Sydney)."""
+    hours = 0.0
+    if area_type == "Toilet" and "toilet_fixtures_per_100sqm" in advanced:
+        fixtures = (sqm / 100.0) * float(advanced["toilet_fixtures_per_100sqm"])
+        # Weighted average time per fixture (min): 60% cubicle(5) + 20% urinal(3) + 20% sink(2)
+        minutes = fixtures * (0.6 * 5 + 0.2 * 3 + 0.2 * 2)
+        hours += minutes / 60.0
+    elif area_type == "Gaming" and "gaming_machines_per_100sqm" in advanced:
+        machines = (sqm / 100.0) * float(advanced["gaming_machines_per_100sqm"])
+        minutes_per_machine = 5
+        hours += (machines * minutes_per_machine) / 60.0
+    elif area_type == "Office" and "desks_per_100sqm" in advanced:
+        desks = (sqm / 100.0) * float(advanced["desks_per_100sqm"])
+        minutes_per_desk = 3
+        hours += (desks * minutes_per_desk) / 60.0
+
+    if hours > 0:
+        # Blend: 40% area-time + 60% item-time for more realism (Sydney logic)
+        return hours
+    return 0.0
 
 
-def effective_weekly_frequency(peak_days: int, nonpeak_freq: float, peak_freq: float) -> float:
-    peak_days = max(0, min(7, int(peak_days)))
-    nonpeak_days = 7 - peak_days
-    f_np = nonpeak_freq if pd.notna(nonpeak_freq) else 0.0
-    f_pk = peak_freq if pd.notna(peak_freq) else f_np
-    return (peak_days * f_pk + nonpeak_days * f_np) / 7.0
+def apply_advanced_multipliers(df: pd.DataFrame, advanced: Dict) -> pd.DataFrame:
+    out = df.copy()
+
+    # Package Service Levels
+    pkg_levels: Dict[str, str] = advanced.get("package_service_levels", {})
+    if pkg_levels:
+        for pkg, level in pkg_levels.items():
+            mult = SERVICE_LEVELS.get(level, 1.0)
+            out.loc[out["package"] == pkg, "hours_per_clean"] *= mult
+
+    # Package Complexity
+    pkg_complex: Dict[str, str] = advanced.get("package_complexity", {})
+    if pkg_complex:
+        for pkg, cx in pkg_complex.items():
+            mult = COMPLEXITY_FACTORS.get(cx, 1.0)
+            out.loc[out["package"] == pkg, "hours_per_clean"] *= mult
+
+    # Special Conditions (global, toggles)
+    specials: Dict[str, bool] = advanced.get("special_conditions", {})
+    if specials:
+        total_mult = 1.0
+        for key, on in specials.items():
+            if on:
+                total_mult *= SPECIAL_CONDITION_MULTIPLIERS.get(key, 1.0)
+        out["hours_per_clean"] *= total_mult
+
+    return out
 
 
-def apply_multipliers(hours: float, service_level: str, complexity: str, special_mult: float = 1.0) -> float:
-    sl = SERVICE_LEVELS.get(service_level or "Standard", 1.0)
-    cx = COMPLEXITY_FACTORS.get(complexity or "Medium", 1.0)
-    return hours * sl * cx * special_mult
+def compute_weekly_hours(
+    sqm: float,
+    area_type: str,
+    freq: float,
+    clean_type: Optional[str],
+    cleantype_multipliers: Dict[str, float],
+    advanced: Optional[Dict] = None,
+    apply_freq_efficiency: bool = True,
+) -> float:
+    # Base area time
+    hours = area_hours_per_clean(sqm, area_type, freq, apply_freq_efficiency=apply_freq_efficiency)
 
+    # Item time (advanced hybrid) – we compute then blend as 60% item + 40% area
+    if advanced:
+        item_hours = add_item_time(area_type, sqm, advanced)
+        if item_hours > 0:
+            hours = hours * 0.4 + item_hours * 0.6
 
-def distribute_weekly_hours(weekly_hours: float, day_weights: Dict[str, float]) -> Dict[str, float]:
-    total_w = sum(day_weights.values())
-    if total_w <= 0:
-        total_w = 1.0
-    return {d: weekly_hours * (w / total_w) for d, w in day_weights.items()}
+    # Clean type multiplier (Detailed/Maintenance)
+    if clean_type:
+        hours *= cleantype_multipliers.get(clean_type, 1.0)
 
+    return hours * freq  # weekly
 
-def split_shifts(daily_hours: float, shift_weights: Dict[str, float]) -> Dict[str, float]:
-    sw_sum = sum(shift_weights.values()) or 1.0
-    return {shift: daily_hours * (w / sw_sum) for shift, w in shift_weights.items()}
-
-# =============================
-# Monte Carlo (Sydney)
-# =============================
-
-def _calc_budget_from_fte(fte_total: float, hourly_wage: float, include_benefits: bool, num_robots: int, smart_facility: bool) -> Dict[str, float]:
-    annual_hours = 52 * 38
-    base_salary = fte_total * hourly_wage * annual_hours
-    labor_cost = base_salary * (1.3 if include_benefits else 1.0)
-    supplies_cost = labor_cost * 0.15
-    robot_cost = num_robots * 35000
-    smart_cost = 50000 if smart_facility else 0
-    mgmt_cost = labor_cost * 0.10
-    total_budget = labor_cost + supplies_cost + robot_cost + smart_cost + mgmt_cost
-    return {
-        "labor_cost": labor_cost,
-        "supplies_cost": supplies_cost,
-        "robot_cost": robot_cost,
-        "smart_facility_cost": smart_cost,
-        "management_cost": mgmt_cost,
-        "total_budget": total_budget,
-    }
-
-
-def run_monte_carlo_sydney(
-    df: pd.DataFrame,
-    base_scenario: str,
-    peak_days_per_week: int,
-    prod_cv: float,
-    deep_cv: float,
-    dens_cv: float,
-    productivity_modifier: float,
-    weekly_hours_contract: float,
-    efficiency_factor: float,
-    default_service: str,
-    default_complex: str,
-    n_iter: int,
-    hourly_wage: float,
-    include_benefits: bool,
-    num_robots: int,
-    smart_facility: bool,
-    adv_service_map: Dict[str, str] = None,
-    adv_complex_map: Dict[str, str] = None,
-    special_mult: float = 1.0,
-    dens_toilet: float = 0.0,
-    dens_gaming: float = 0.0,
-    dens_desks: float = 0.0,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Simulate uncertainty. If base_scenario=='Advanced', also vary fixture density.
-    prod_cv, deep_cv, dens_cv are given as decimals (e.g., 0.15 for ±15%).
-    """
-    results_fte = np.zeros(n_iter)
-    results_budget = np.zeros(n_iter)
-
-    area_types = list(PRODUCTIVITY_RATES_SQM_PER_HR.keys())
-
-    # Ensure dicts
-    adv_service_map = adv_service_map or {}
-    adv_complex_map = adv_complex_map or {}
-
-    for i in range(n_iter):
-        # Sample per-area productivity multipliers
-        sampled_prod = {}
-        sampled_deep = {}
-        for at in area_types:
-            m = max(0.6, np.random.normal(1.0, prod_cv))
-            md = max(0.6, np.random.normal(1.0, deep_cv))
-            sampled_prod[at] = max(1e-6, PRODUCTIVITY_RATES_SQM_PER_HR.get(at, 250) * m)
-            sampled_deep[at] = max(1e-6, DEEP_PRODUCTIVITY_RATES_SQM_PER_HR.get(at, 150) * md)
-
-        # Density multipliers (only used if base=Advanced)
-        dens_mul = max(0.3, np.random.normal(1.0, dens_cv)) if base_scenario == 'Advanced' else 1.0
-        d_toilet = dens_toilet * dens_mul
-        d_gaming = dens_gaming * dens_mul
-        d_desks  = dens_desks  * dens_mul
-
-        weekly_hours_total = 0.0
-        for _, r in df.iterrows():
-            at = r["area_type"]
-            sqm = float(r["sqm"]) if pd.notna(r["sqm"]) else 0.0
-            # Routine hours per clean
-            if base_scenario == 'Advanced':
-                # Hybrid: area + items using (possibly jittered) densities
-                area_based = hours_per_clean_area(sqm, at, sampled_prod) * productivity_modifier
-                item_hours = 0.0
-                if at == 'Toilet' and d_toilet > 0:
-                    num = (sqm / 100.0) * d_toilet
-                    mins = num * (0.6*TASK_TIMES_MIN['toilet_cubicle'] + 0.2*TASK_TIMES_MIN['urinal'] + 0.2*TASK_TIMES_MIN['sink'])
-                    item_hours = mins / 60.0
-                elif at == 'Gaming' and d_gaming > 0:
-                    num = (sqm / 100.0) * d_gaming
-                    item_hours = (num * TASK_TIMES_MIN['gaming_machine']) / 60.0
-                elif at == 'Office' and d_desks > 0:
-                    num = (sqm / 100.0) * d_desks
-                    item_hours = (num * TASK_TIMES_MIN['office_desk']) / 60.0
-                hpc_r = area_based*0.4 + item_hours*0.6 if item_hours>0 else area_based
-            else:
-                hpc_r = hours_per_clean_area(sqm, at, sampled_prod) * productivity_modifier
-
-            eff_freq = effective_weekly_frequency(peak_days_per_week, r["freq_nonpeak_per_wk"], r["freq_peak_per_wk"])
-            wh_r = hpc_r * eff_freq
-
-            # Deep
-            if pd.notna(r.get("deep_minutes_per_clean_override", np.nan)):
-                hpc_d = float(r["deep_minutes_per_clean_override"]) / 60.0 * productivity_modifier
-            else:
-                hpc_d = hours_per_clean_area(sqm, at, sampled_deep) * productivity_modifier
-            wh_d = hpc_d * (r["freq_detailed_per_wk"] if pd.notna(r["freq_detailed_per_wk"]) else 0.0)
-
-            # Multipliers
-            if base_scenario == 'Advanced':
-                svc = adv_service_map.get(r['package'], default_service)
-                cpx = adv_complex_map.get(r['package'], default_complex)
-                wh = apply_multipliers(wh_r, svc, cpx, special_mult) + apply_multipliers(wh_d, svc, cpx, special_mult)
-            else:
-                wh = apply_multipliers(wh_r, default_service, default_complex) + apply_multipliers(wh_d, default_service, default_complex)
-
-            weekly_hours_total += wh
-
-        fte = weekly_hours_total / (weekly_hours_contract * efficiency_factor)
-        results_fte[i] = fte
-        budget = _calc_budget_from_fte(fte, hourly_wage, include_benefits, num_robots, smart_facility)
-        results_budget[i] = budget["total_budget"]
-
-    return results_fte, results_budget
 
 # =============================
 # Streamlit App
 # =============================
-st.set_page_config(page_title="Crown Sydney FTE Calculator", layout="wide")
-st.title("🏙️ Crown Sydney FTE Calculator")
-st.caption("SQM/productivity like Melbourne, with a simple Peak Days slider and a Staffing Curve tab.")
+st.set_page_config(page_title="Crown Perth FTE Calculator", layout="wide")
+st.title("🦢 Crown Perth – FTE Calculator (Sydney logic + Clean Type)")
+st.caption("Standard & Advanced modes. Adds Detailed vs Maintenance clean for Perth data.")
 
+# -----------------------------
+# Sidebar – Inputs
+# -----------------------------
 with st.sidebar:
-    st.header("📁 Data")
-    file = st.file_uploader("Upload Crown Sydney Scope (xlsx/csv)", type=["xlsx", "xls", "csv"])  
+    st.header("📥 Upload Perth Scope")
+    uploaded = st.file_uploader(
+        "Upload crown_perth.csv",
+        type=["csv"],
+        help="Perth scope CSV. Flexible columns supported (see 'Expected Columns' below).",
+    )
 
     st.divider()
-    st.header("⚙️ Parameters")
-    productivity_modifier = st.slider("Productivity Adjustment", 0.7, 1.3, 1.0, 0.05)
-    weekly_hours_contract = st.number_input("Standard Weekly Hours", 35, 45, 40)
-    efficiency_factor = st.slider("Efficiency Factor", 0.7, 0.95, 0.85, 0.05)
-
-    st.subheader("Service & Complexity (applies to all unless overridden later)")
-    default_service = st.selectbox("Service Level", list(SERVICE_LEVELS.keys()), index=1)
-    default_complex = st.selectbox("Complexity", list(COMPLEXITY_FACTORS.keys()), index=1)
+    st.subheader("⚙️ Core Parameters")
+    productivity_modifier = st.slider("Productivity Adjustment", 0.7, 1.3, 1.0, 0.05,
+                                      help="Site factor applied to hours per clean (1.0 = Sydney default)")
+    weekly_hours_std = st.number_input("Standard Weekly Hours", 35, 45, 40)
+    efficiency = st.slider("Efficiency Factor", 0.70, 0.95, 0.85, 0.05,
+                           help="Accounts for breaks, travel time, toolbox talks, etc.")
 
     st.divider()
-    st.header("📈 Peak Mixing")
-    preset = st.radio("Preset", ["Quiet (1)", "Normal (3)", "Event/Holiday (5)"] , index=1, horizontal=True)
-    preset_map = {"Quiet (1)": 1, "Normal (3)": 3, "Event/Holiday (5)": 5}
-    peak_days_per_week = st.slider("Peak days per week", 0, 7, preset_map[preset])
-
-    st.divider()
-    st.header("💵 Budget")
-    hourly_wage = st.number_input("Hourly Wage (AUD)", 20.0, 60.0, 25.0, 0.5)
-    include_benefits = st.checkbox("Include Benefits & Overhead (+30%)", True)
-    num_robots = st.number_input("Robots (units)", 0, 50, 0)
-    smart_facility = st.checkbox("Smart Facility Systems", False)
-    operational_pattern = st.selectbox("Operational Pattern", ["24/7", "16 hours", "8 hours"], index=0)
-
-# Main workflow
-if not file:
-    st.info("👈 Upload the Sydney scope to begin. Expected columns include: 'Package', 'Building', 'Level', 'Location', 'SQM', 'Detailed Clean Frequency (# per week) Standard', 'NON-PEAK Freq (# per week) Standard', 'PEAK Freq (# per week) Standard'.")
-    st.stop()
-
-# Load
-import os
-name = getattr(file, 'name', 'uploaded')
-ext = os.path.splitext(name)[1].lower()
-if ext == '.csv':
-    raw = pd.read_csv(file)
-else:
-    raw = pd.read_excel(file)
-raw = clean_columns(raw)
-raw = map_columns(raw)
-
-# Verify
-required = ["package", "building", "level", "location", "sqm", "freq_detailed_raw", "freq_nonpeak_per_wk", "freq_peak_per_wk"]
-missing = [c for c in required if c not in raw.columns]
-if missing:
-    st.error(f"Missing required columns: {missing}")
-    st.dataframe(pd.DataFrame({"Available": raw.columns}))
-    st.stop()
-
-# Clean values
-df = raw.copy()
-df["sqm"] = pd.to_numeric(df["sqm"], errors="coerce").fillna(0)
-df["freq_nonpeak_per_wk"] = pd.to_numeric(df["freq_nonpeak_per_wk"], errors="coerce")
-df["freq_peak_per_wk"] = pd.to_numeric(df["freq_peak_per_wk"], errors="coerce")
-
-# Interpret Detailed field
-freq_det, mins_det, interp_det = [], [], []
-for v in df["freq_detailed_raw"].tolist():
-    f, m, tag = parse_detailed_field(v)
-    freq_det.append(f)
-    mins_det.append(m)
-    interp_det.append(tag)
-
-df["freq_detailed_per_wk"] = freq_det
-df["deep_minutes_per_clean_override"] = mins_det
-df["detailed_interpretation"] = interp_det
-
-# Area type
-
-df["area_type"] = [classify_area_type(r["location"], r.get("package", "")) for _, r in df.iterrows()]
-
-# Hours per clean (routine and deep)
-
-df["hours_per_clean_routine"] = [
-    hours_per_clean_area(r["sqm"], r["area_type"], PRODUCTIVITY_RATES_SQM_PER_HR) * productivity_modifier
-    for _, r in df.iterrows()
-]
-
-# Deep via override minutes if present, else deep productivity
-hpc_deep = []
-for _, r in df.iterrows():
-    if pd.notna(r["deep_minutes_per_clean_override"]):
-        hpc_deep.append(float(r["deep_minutes_per_clean_override"]) / 60.0)
-    else:
-        hpc_deep.append(hours_per_clean_area(r["sqm"], r["area_type"], DEEP_PRODUCTIVITY_RATES_SQM_PER_HR) * productivity_modifier)
-
-df["hours_per_clean_deep"] = hpc_deep
-
-# Effective weekly frequency (routine)
-
-df["effective_routine_freq_per_wk"] = [
-    effective_weekly_frequency(peak_days_per_week, r["freq_nonpeak_per_wk"], r["freq_peak_per_wk"])
-    for _, r in df.iterrows()
-]
-
-# Weekly hours split
-
-df["weekly_hours_routine"] = df["hours_per_clean_routine"] * df["effective_routine_freq_per_wk"]
-df["weekly_hours_detailed"] = df["hours_per_clean_deep"] * df["freq_detailed_per_wk"]
-
-# Apply global service/complexity multipliers (kept simple like MEL)
-special_mult = 1.0
-
-df["weekly_hours_routine"] = [apply_multipliers(h, default_service, default_complex, special_mult) for h in df["weekly_hours_routine"]]
-df["weekly_hours_detailed"] = [apply_multipliers(h, default_service, default_complex, special_mult) for h in df["weekly_hours_detailed"]]
-
-# Totals
-
-df["weekly_hours_total"] = df["weekly_hours_routine"] + df["weekly_hours_detailed"]
-
-total_weekly_hours = float(df["weekly_hours_total"].sum())
-fte_total = total_weekly_hours / (weekly_hours_contract * efficiency_factor)
-
-# --- Mode Tabs (visual, like Melbourne) ---
-st.markdown("---")
-mode_tab1, mode_tab2, mode_tab3 = st.tabs(["Standard Calculation", "Advanced Mode", "Risk (Monte Carlo)"])
-with mode_tab1:
-    st.caption("Standard Calculation uses the parameters in the sidebar. Results are shown below.")
-
-    std_tabs = st.tabs(["Summary", "Package Analysis", "Building Analysis", "Area Type Analysis", "Staffing Curve", "Budget"]) 
-    (summary, by_package, by_building, by_areatype, staffing, budget) = std_tabs
-
-    with summary:
-        col1, col2, col3, col4 = st.columns(4)
-        with col1:
-            st.metric("Total FTE Required", f"{fte_total:.1f}")
-        with col2:
-            st.metric("Total Areas", f"{len(df):,}")
-        with col3:
-            st.metric("Total Area (SQM)", f"{df['sqm'].sum():,.0f}")
-        with col4:
-            st.metric("Peak Days/Week", f"{peak_days_per_week}")
-
-        st.subheader("Top 10 by Weekly Hours")
-        top10 = df.sort_values("weekly_hours_total", ascending=False).head(10)[
-            ["location", "package", "sqm", "area_type", "effective_routine_freq_per_wk", "freq_detailed_per_wk", "weekly_hours_routine", "weekly_hours_detailed", "weekly_hours_total"]
-        ].rename(columns={
-            "location": "Location",
-            "package": "Package",
-            "sqm": "SQM",
-            "area_type": "Area Type",
-            "effective_routine_freq_per_wk": "Routine Freq (eff/wk)",
-            "freq_detailed_per_wk": "Detailed Freq (/wk)",
-            "weekly_hours_routine": "Routine Hrs/Wk",
-            "weekly_hours_detailed": "Detailed Hrs/Wk",
-            "weekly_hours_total": "Total Hrs/Wk",
-        })
-        top10[["Routine Hrs/Wk","Detailed Hrs/Wk","Total Hrs/Wk"]] = top10[["Routine Hrs/Wk","Detailed Hrs/Wk","Total Hrs/Wk"]].round(2)
-        st.dataframe(top10, use_container_width=True, hide_index=True)
-
-    with by_package:
-        g = df.groupby("package").agg(
-            Total_FTE=("weekly_hours_total", lambda s: s.sum() / (weekly_hours_contract * efficiency_factor)),
-            Total_SQM=("sqm", "sum"),
-            Areas=("location", "count"),
-            Weekly_Hours=("weekly_hours_total", "sum"),
-        ).sort_values("Total_FTE", ascending=False)
-        st.dataframe(g.round(2), use_container_width=True)
-        fig = px.bar(g.reset_index(), x="package", y="Total_FTE", title="FTE by Package", color="Total_FTE", color_continuous_scale="Blues")
-        fig.update_layout(height=420)
-        st.plotly_chart(fig, use_container_width=True)
-
-    with by_building:
-        g = df.groupby("building").agg(
-            Total_FTE=("weekly_hours_total", lambda s: s.sum() / (weekly_hours_contract * efficiency_factor)),
-            Total_SQM=("sqm", "sum"),
-            Areas=("location", "count"),
-            Weekly_Hours=("weekly_hours_total", "sum"),
-        ).sort_values("Total_FTE", ascending=False)
-        st.dataframe(g.round(2), use_container_width=True)
-        fig = px.bar(g.reset_index(), x="building", y="Total_FTE", title="FTE by Building", color="Total_FTE", color_continuous_scale="Viridis")
-        fig.update_layout(height=420)
-        st.plotly_chart(fig, use_container_width=True)
-
-    with by_areatype:
-        g = df.groupby("area_type").agg(
-            Total_FTE=("weekly_hours_total", lambda s: s.sum() / (weekly_hours_contract * efficiency_factor)),
-            Total_SQM=("sqm", "sum"),
-            Areas=("location", "count"),
-            Weekly_Hours=("weekly_hours_total", "sum"),
-        ).sort_values("Total_FTE", ascending=False)
-        st.dataframe(g.round(2), use_container_width=True)
-        rates_df = pd.DataFrame.from_dict(PRODUCTIVITY_RATES_SQM_PER_HR, orient="index", columns=["SQM/Hour"]).rename_axis("Area Type").reset_index()
-        fig = px.bar(rates_df, x="Area Type", y="SQM/Hour", title="Routine Productivity Rates")
-        fig.update_layout(height=420)
-        st.plotly_chart(fig, use_container_width=True)
-
-    with staffing:
-        st.markdown("### Weekly Staffing Curve (Routine vs Detailed)")
-        routine_days = df["weekly_hours_routine"].sum()
-        detailed_days = df["weekly_hours_detailed"].sum()
-        day_split_r = distribute_weekly_hours(routine_days, DEFAULT_DAY_WEIGHTS)
-        day_split_d = distribute_weekly_hours(detailed_days, DEFAULT_DAY_WEIGHTS)
-        curve = pd.DataFrame({
-            "Day": list(DEFAULT_DAY_WEIGHTS.keys()),
-            "Routine Hrs": [day_split_r[d] for d in DEFAULT_DAY_WEIGHTS.keys()],
-            "Detailed Hrs": [day_split_d[d] for d in DEFAULT_DAY_WEIGHTS.keys()],
-        })
-        curve["Total Hrs"] = curve["Routine Hrs"] + curve["Detailed Hrs"]
-        st.dataframe(curve.round(2), use_container_width=True, hide_index=True)
-        fig = go.Figure()
-        fig.add_trace(go.Bar(name="Routine", x=curve["Day"], y=curve["Routine Hrs"]))
-        fig.add_trace(go.Bar(name="Detailed", x=curve["Day"], y=curve["Detailed Hrs"]))
-        fig.update_layout(barmode="stack", title="Weekly Hours by Day")
-        st.plotly_chart(fig, use_container_width=True)
-        rows = []
-        for _, r in curve.iterrows():
-            for shift, w in DEFAULT_SHIFT_WEIGHTS.items():
-                hrs = r["Total Hrs"] * w
-                fte = hrs / (weekly_hours_contract * efficiency_factor)
-                rows.append({"Day": r["Day"], "Shift": shift, "Hours": hrs, "FTE": fte})
-        shift_tbl = pd.DataFrame(rows)
-        st.subheader("Recommended FTE by Day & Shift")
-        pivot = shift_tbl.pivot(index="Day", columns="Shift", values="FTE").reindex(list(DEFAULT_DAY_WEIGHTS.keys()))
-        st.dataframe(pivot.round(2), use_container_width=True)
-
-    with budget:
-        st.subheader("Budget Analysis")
-        annual_hours = 52 * 38
-        base_salary = fte_total * hourly_wage * annual_hours
-        labor_cost = base_salary * (1.3 if include_benefits else 1.0)
-        supplies_cost = labor_cost * 0.15
-        robot_cost = num_robots * 35000
-        smart_cost = 50000 if smart_facility else 0
-        mgmt_cost = labor_cost * 0.10
-        total_budget = labor_cost + supplies_cost + robot_cost + smart_cost + mgmt_cost
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Total Annual Budget", f"${total_budget:,.0f}")
-        c2.metric("Labor Cost", f"${labor_cost:,.0f}")
-        c3.metric("Cost per FTE", f"${(labor_cost / fte_total) if fte_total>0 else 0:,.0f}")
-        bdf = pd.DataFrame({
-            "Category": ["Labor", "Supplies", "Robots", "Smart Systems", "Management"],
-            "Annual Cost": [labor_cost, supplies_cost, robot_cost, smart_cost, mgmt_cost],
-        })
-        bdf["%"] = (bdf["Annual Cost"] / total_budget * 100).round(1)
-        st.dataframe(bdf.style.format({"Annual Cost": "${:,.0f}", "%": "{:.1f}%"}), use_container_width=True, hide_index=True)
-        fig = px.bar(bdf, x="Category", y="Annual Cost", title="Annual Budget by Category", text="Annual Cost")
-        fig.update_traces(texttemplate='$%{text:,.0f}', textposition='outside')
-        fig.update_layout(height=420)
-        st.plotly_chart(fig, use_container_width=True)
-
-with mode_tab2:
-    st.markdown("### Advanced Mode — per‑package service & complexity, plus special conditions")
-    st.caption("Advanced uses a hybrid timing model: SQM/productivity blended with fixture-density (if provided). Multipliers apply to both routine and detailed hours.")
-
-    # Build package lists
-    packages = sorted([p for p in df['package'].dropna().unique().tolist() if str(p).strip()])
-
+    st.subheader("🧽 Clean Type Multipliers (Perth)")
     colA, colB = st.columns(2)
     with colA:
-        st.subheader("Service Level per Package")
-        adv_service = {}
-        for p in packages:
-            adv_service[p] = st.selectbox(f"{p}", list(SERVICE_LEVELS.keys()), index=1, key=f"adv_service_{p}")
+        mult_detailed = st.number_input("Detailed Multiplier", min_value=0.5, max_value=2.0,
+                                        value=DEFAULT_CLEANTYPE_MULTIPLIERS["Detailed"], step=0.05)
     with colB:
-        st.subheader("Complexity per Package")
-        adv_complex = {}
-        for p in packages:
-            adv_complex[p] = st.selectbox(f"{p}", list(COMPLEXITY_FACTORS.keys()), index=1, key=f"adv_complex_{p}")
+        mult_maint = st.number_input("Maintenance Multiplier", min_value=0.5, max_value=2.0,
+                                     value=DEFAULT_CLEANTYPE_MULTIPLIERS["Maintenance"], step=0.05)
+    cleantype_multipliers = {"Detailed": mult_detailed, "Maintenance": mult_maint}
 
-    st.subheader("Fixture Density (per 100 sqm)")
-    cfd1, cfd2, cfd3 = st.columns(3)
-    with cfd1:
-        dens_toilet = st.number_input("Toilet fixtures", 0, 50, 10, help="Total of cubicles+urinals+sinks per 100 sqm")
-    with cfd2:
-        dens_gaming = st.number_input("Gaming machines", 0, 50, 7)
-    with cfd3:
-        dens_desks = st.number_input("Office desks", 0, 50, 4)
+    st.divider()
+    st.subheader("💸 Budget Settings")
+    hourly_wage = st.number_input("Hourly Wage (AUD)", 20.0, 40.0, 25.0, 0.5)
+    include_benefits = st.checkbox("Include Benefits & Overhead (30%)", True)
+    num_robots = st.number_input("Number of Cleaning Robots", 0, 50, 0)
+    smart_facility = st.checkbox("Smart Facility Systems (50k/yr)", False)
+    operational_pattern = st.selectbox("Operational Pattern", ["24/7", "16 hours", "8 hours"]) 
 
-    st.subheader("Special Conditions (global multipliers)")
-    ca, cb, cc = st.columns(3)
-    with ca:
-        sc_high_traffic = st.checkbox("High traffic (+15%)", value=False)
-        sc_food = st.checkbox("Food service (+20%)", value=False)
-    with cb:
-        sc_medical = st.checkbox("Medical grade (+30%)", value=False)
-        sc_difficult = st.checkbox("Difficult access (+10%)", value=False)
-    with cc:
-        sc_automated = st.checkbox("Automated equipment (−20%)", value=False)
-        sc_green = st.checkbox("Green cleaning (+5%)", value=False)
+# -----------------------------
+# Load + Normalize Data
+# -----------------------------
+@st.cache_data(show_spinner=False)
+def load_perth_csv(file) -> pd.DataFrame:
+    encodings = ['utf-8-sig', 'latin1', 'utf-16', 'cp1252']
 
-    special_mult = 1.0
-    if sc_high_traffic: special_mult *= 1.15
-    if sc_food: special_mult *= 1.20
-    if sc_medical: special_mult *= 1.30
-    if sc_difficult: special_mult *= 1.10
-    if sc_automated: special_mult *= 0.80
-    if sc_green: special_mult *= 1.05
+    for encoding in encodings:
+        try:
+            file.seek(0)  # Reset file pointer to the start
+            df = pd.read_csv(file, sep=None, engine="python", encoding=encoding)
+            break  # If successful, exit the loop
+        except UnicodeDecodeError:
+            continue
+        except Exception as e:
+            file.seek(0)
+            try:
+                df = pd.read_table(file, encoding=encoding)
+                break
+            except Exception:
+                continue
+    else:
+        # If all encodings fail
+        st.error("Failed to read the file with common encodings. Please check the file format.")
+        return pd.DataFrame()
 
-    run_adv = st.button("Calculate Advanced FTE", type="primary")
+    original_cols = df.columns.tolist()
 
-    if run_adv:
-        # create working copy
-        df_adv = df.copy()
-        # Persist settings for MC tab
-        st.session_state['adv_service_map'] = adv_service
-        st.session_state['adv_complex_map'] = adv_complex
-        st.session_state['adv_special_mult'] = special_mult
-        st.session_state['adv_dens'] = {"toilet": dens_toilet, "gaming": dens_gaming, "desks": dens_desks}
+    # Normalize headers
+    df.columns = (
+        df.columns.astype(str)
+        .str.replace("\u00A0", " ")             # non-breaking space
+        .str.strip()
+        .str.replace(r"\r\n|\r|\n", " ", regex=True)
+        .str.replace(r"\s+", " ", regex=True)   # collapse multi-spaces
+        .str.lower()
+    )
 
-        # Per‑package multipliers
-        svc_map = df_adv['package'].map(adv_service).fillna('Standard')
-        cpx_map = df_adv['package'].map(adv_complex).fillna('Medium')
-        svc_mult = svc_map.map(SERVICE_LEVELS).fillna(1.0)
-        cpx_mult = cpx_map.map(COMPLEXITY_FACTORS).fillna(1.0)
-        pkg_mult = (svc_mult * cpx_mult * special_mult)
+    # Explicit Perth mapping (tolerant of the “Standard” suffix)
+    mapping = {}
+    for c in df.columns:
+        cl = c
+        if "building" in cl:
+            mapping[c] = "building"
+        elif "package" in cl:
+            mapping[c] = "package"
+        elif any(k in cl for k in ["location", "area", "room"]):
+            mapping[c] = "location"
+        elif any(k in cl for k in ["sqm", "m2"]):
+            mapping[c] = "sqm"
+        elif "minimum standards reference" in cl:
+            mapping[c] = "min_standards_ref"
+        elif ("detailed" in cl and "frequency" in cl):
+            mapping[c] = "freq_detailed"
+        elif ("maintenance" in cl and "frequency" in cl):
+            mapping[c] = "freq_maintenance"
+        elif cl in {"frequency", "frequency_per_week"} or ("freq" in cl and "week" in cl):
+            mapping[c] = "frequency_per_week"
 
-        # Hybrid hours per clean (routine): 40% area-based + 60% item-based if density applies
-        hybrid_hpc = []
-        for _, r in df_adv.iterrows():
-            area_based = r['hours_per_clean_routine']
-            item_hours = 0.0
-            sqm = float(r['sqm']) if pd.notna(r['sqm']) else 0.0
-            at = r['area_type']
-            if at == 'Toilet' and dens_toilet > 0:
-                num = (sqm / 100.0) * dens_toilet
-                mins = num * (0.6*TASK_TIMES_MIN['toilet_cubicle'] + 0.2*TASK_TIMES_MIN['urinal'] + 0.2*TASK_TIMES_MIN['sink'])
-                item_hours = mins / 60.0
-            elif at == 'Gaming' and dens_gaming > 0:
-                num = (sqm / 100.0) * dens_gaming
-                item_hours = (num * TASK_TIMES_MIN['gaming_machine']) / 60.0
-            elif at == 'Office' and dens_desks > 0:
-                num = (sqm / 100.0) * dens_desks
-                item_hours = (num * TASK_TIMES_MIN['office_desk']) / 60.0
-            if item_hours > 0:
-                hybrid_hpc.append(area_based*0.4 + item_hours*0.6)
-            else:
-                hybrid_hpc.append(area_based)
-        df_adv['hours_per_clean_routine_adv'] = hybrid_hpc
+    df = df.rename(columns=mapping)
 
-        # Weekly hours (apply effective routine freq and detailed same as standard)
-        df_adv['weekly_hours_routine_adv'] = df_adv['hours_per_clean_routine_adv'] * df_adv['effective_routine_freq_per_wk']
-        df_adv['weekly_hours_detailed_adv'] = df_adv['hours_per_clean_deep'] * df_adv['freq_detailed_per_wk']
+    # Required (Perth has no 'level')
+    required = ["package", "building", "location", "sqm"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        st.error(f"Missing required columns: {missing}")
+        st.info(f"Uploaded columns: {original_cols}")
+        return pd.DataFrame()
 
-        # Apply multipliers
-        df_adv['weekly_hours_routine_adv'] = [apply_multipliers(h, svc_map.iloc[i], cpx_map.iloc[i], special_mult) for i,h in enumerate(df_adv['weekly_hours_routine_adv'])]
-        df_adv['weekly_hours_detailed_adv'] = [apply_multipliers(h, svc_map.iloc[i], cpx_map.iloc[i], special_mult) for i,h in enumerate(df_adv['weekly_hours_detailed_adv'])]
+    # Clean SQM (handle '-', '—', '_' and blanks)
+    if "sqm" in df.columns:
+        df["sqm"] = df["sqm"].replace({"-": np.nan, "—": np.nan, "_": np.nan, "": np.nan, " ": np.nan})
 
-        df_adv['weekly_hours_total_adv'] = df_adv['weekly_hours_routine_adv'] + df_adv['weekly_hours_detailed_adv']
+    # Coerce numerics
+    for col in ["sqm", "frequency_per_week", "freq_detailed", "freq_maintenance"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
 
-        fte_adv = float(df_adv['weekly_hours_total_adv'].sum()) / (weekly_hours_contract * efficiency_factor)
-        fte_std = float(df['weekly_hours_total'].sum()) / (weekly_hours_contract * efficiency_factor)
+    # If no freq columns recognized, try auto-detect; else fall back to zeros
+    if not ("frequency_per_week" in df.columns or ("freq_detailed" in df.columns and "freq_maintenance" in df.columns)):
+        freq_like = [c for c in df.columns if "frequency" in c]
+        for c in freq_like:
+            if "detailed" in c and "freq_detailed" not in df.columns:
+                df = df.rename(columns={c: "freq_detailed"})
+            elif "maintenance" in c and "freq_maintenance" not in df.columns:
+                df = df.rename(columns={c: "freq_maintenance"})
+        if not ("frequency_per_week" in df.columns or ("freq_detailed" in df.columns and "freq_maintenance" in df.columns)):
+            df["freq_detailed"] = 0.0
+            df["freq_maintenance"] = 0.0
+            st.warning("No frequency columns detected. Created zeroed 'freq_detailed' and 'freq_maintenance'. Please verify your CSV headers.")
 
-        # Header metrics like MEL Advanced
-        st.markdown("### 📊 Advanced Calculation Results")
-        mA1, mA2, mA3 = st.columns(3)
-        mA1.metric("Standard FTE", f"{fte_std:.1f}")
-        mA2.metric("Advanced FTE", f"{fte_adv:.1f}")
-        diff = fte_adv - fte_std
-        mA3.metric("Difference", f"{diff:+.1f}", f"{(diff/max(fte_std,1e-6))*100:+.1f}%")
+    # Drop invalid areas
+    df = df[pd.to_numeric(df["sqm"], errors="coerce").fillna(0) > 0].copy()
 
-        # Sub-tabs inside Advanced like MEL: Summary, Package, Building, Area Type, Budget
-        adv_tabs = st.tabs(["Summary", "Package Analysis", "Building Analysis", "Area Type Analysis", "Budget"]) 
-        (adv_sum, adv_pkg, adv_bld, adv_area, adv_budget) = adv_tabs
+    # Area type
+    df["area_type"] = df.apply(lambda r: classify_area_type(r.get("location", ""), r.get("package", "")), axis=1)
 
-        total_hours_adv = float(df_adv['weekly_hours_total_adv'].sum())
-        avg_freq = float(df_adv['effective_routine_freq_per_wk'].mean()) if 'effective_routine_freq_per_wk' in df_adv else 0.0
-        # Shift recommendations using default shift weights
-        morning_fte = total_hours_adv * DEFAULT_SHIFT_WEIGHTS['Morning (06-14)'] / (weekly_hours_contract*efficiency_factor)
-        afternoon_fte = total_hours_adv * DEFAULT_SHIFT_WEIGHTS['Afternoon (14-22)'] / (weekly_hours_contract*efficiency_factor)
-        night_fte = total_hours_adv * DEFAULT_SHIFT_WEIGHTS['Night (22-06)'] / (weekly_hours_contract*efficiency_factor)
-
-        with adv_sum:
-            a1, a2, a3, a4 = st.columns(4)
-            a1.metric("Total FTE Required", f"{fte_adv:.1f}")
-            a2.metric("Total Areas", f"{len(df_adv):,}")
-            a3.metric("Total Area (SQM)", f"{df_adv['sqm'].sum():,.0f}")
-            a4.metric("Avg Frequency/Week", f"{avg_freq:.1f}")
-
-            st.markdown("### 🧑‍🤝‍🧑 Shift Recommendations")
-            s1, s2, s3 = st.columns(3)
-            s1.markdown("**Morning (6am–2pm)**\n\n{:.1f} FTE".format(morning_fte))
-            s2.markdown("**Afternoon (2pm–10pm)**\n\n{:.1f} FTE".format(afternoon_fte))
-            s3.markdown("**Night (10pm–6am)**\n\n{:.1f} FTE".format(night_fte))
-
-            # Impact pills
-            lux_cnt = sum(1 for p,v in adv_service.items() if v in ("Premium","Luxury"))
-            sc_cnt = sum([sc_high_traffic, sc_food, sc_medical, sc_difficult, sc_automated, sc_green])
-            # simple confidence heuristic
-            missing_sqm_ratio = float((df_adv['sqm']<=0).sum())/max(len(df_adv),1)
-            missing_freq_ratio = float(df_adv['effective_routine_freq_per_wk'].isna().sum())/max(len(df_adv),1)
-            confidence = max(0.5, 1.0 - 0.3*missing_sqm_ratio - 0.2*missing_freq_ratio) * 100
-            cA, cB, cC = st.columns(3)
-            cA.info(f"Premium/Luxury Packages: {lux_cnt}")
-            cB.info(f"Special Conditions Applied: {sc_cnt}")
-            cC.info(f"Calculation Confidence: {confidence:.0f}%")
-
-            st.markdown("### 🔝 Top 10 Areas by FTE Requirement")
-            topA = df_adv.sort_values('weekly_hours_total_adv', ascending=False).head(10)[[
-                'location','package','sqm','area_type','effective_routine_freq_per_wk','weekly_hours_total_adv'
-            ]].rename(columns={'location':'Location','package':'Package','sqm':'SQM','area_type':'Area Type','effective_routine_freq_per_wk':'Frequency/Week','weekly_hours_total_adv':'FTE Required (hrs/wk)'})
-            st.dataframe(topA.round(2), use_container_width=True, hide_index=True)
-
-        with adv_pkg:
-            gA = df_adv.groupby('package').agg(
-                Total_FTE_Adv=("weekly_hours_total_adv", lambda s: s.sum()/(weekly_hours_contract*efficiency_factor)),
-                Total_SQM=("sqm","sum"), Areas=("location","count"), Weekly_Hours_Adv=("weekly_hours_total_adv","sum")
-            ).sort_values('Total_FTE_Adv', ascending=False).round(2)
-            st.dataframe(gA, use_container_width=True)
-
-        with adv_bld:
-            gB = df_adv.groupby('building').agg(
-                Total_FTE_Adv=("weekly_hours_total_adv", lambda s: s.sum()/(weekly_hours_contract*efficiency_factor)),
-                Total_SQM=("sqm","sum"), Areas=("location","count"), Weekly_Hours_Adv=("weekly_hours_total_adv","sum")
-            ).sort_values('Total_FTE_Adv', ascending=False).round(2)
-            st.dataframe(gB, use_container_width=True)
-
-        with adv_area:
-            gT = df_adv.groupby('area_type').agg(
-                Total_FTE_Adv=("weekly_hours_total_adv", lambda s: s.sum()/(weekly_hours_contract*efficiency_factor)),
-                Total_SQM=("sqm","sum"), Areas=("location","count"), Weekly_Hours_Adv=("weekly_hours_total_adv","sum")
-            ).sort_values('Total_FTE_Adv', ascending=False).round(2)
-            st.dataframe(gT, use_container_width=True)
-
-        with adv_budget:
-            annual_hours = 52 * 38
-            base_salary = fte_adv * hourly_wage * annual_hours
-            labor_cost = base_salary * (1.3 if include_benefits else 1.0)
-            supplies_cost = labor_cost * 0.15
-            robot_cost = num_robots * 35000
-            smart_cost = 50000 if smart_facility else 0
-            mgmt_cost = labor_cost * 0.10
-            total_budget = labor_cost + supplies_cost + robot_cost + smart_cost + mgmt_cost
-            st.metric("Total Annual Budget (Adv)", f"${total_budget:,.0f}")
-
-        # (Keep legacy table at the end if needed)
-        st.markdown("#### Top 10 Areas (Advanced)")
-        topA = df_adv.sort_values('weekly_hours_total_adv', ascending=False).head(10)[[
-            'location','package','sqm','area_type','weekly_hours_routine_adv','weekly_hours_detailed_adv','weekly_hours_total_adv'
-        ]].rename(columns={
-            'location':'Location','package':'Package','sqm':'SQM','area_type':'Area Type',
-            'weekly_hours_routine_adv':'Routine Hrs/Wk (Adv)','weekly_hours_detailed_adv':'Detailed Hrs/Wk (Adv)','weekly_hours_total_adv':'Total Hrs/Wk (Adv)'
-        })
-        st.dataframe(topA.round(2), use_container_width=True, hide_index=True)
-
-        st.markdown("#### Package Summary (Advanced)")
-        gA = df_adv.groupby('package').agg(
-            Total_FTE_Adv=("weekly_hours_total_adv", lambda s: s.sum()/(weekly_hours_contract*efficiency_factor)),
-            Total_SQM=("sqm","sum"),
-            Areas=("location","count"),
-            Weekly_Hours_Adv=("weekly_hours_total_adv","sum")
-        ).sort_values('Total_FTE_Adv', ascending=False).round(2)
-        st.dataframe(gA, use_container_width=True)
+    # Debug: show what the app sees
+    st.caption(f"Mapped columns: {list(df.columns)}")
+    return df
 
 
-with mode_tab3:
-    st.markdown("### Risk (Monte Carlo)")
-    st.caption("Turn your point estimate into a probability range. Choose a base scenario, set uncertainties, then simulate.")
+def calc_budget(total_fte: float, hourly_wage: float, include_benefits: bool,
+                num_robots: int, smart_facility: bool) -> Dict[str, float]:
+    annual_hours = 52 * 38
+    base_salary = total_fte * hourly_wage * annual_hours
+    labor = base_salary * (1.3 if include_benefits else 1.0)
+    supplies = labor * 0.15
+    robots = num_robots * 35000
+    smart = 50000 if smart_facility else 0
+    mgmt = labor * 0.10
+    total = labor + supplies + robots + smart + mgmt
+    return {
+        "labor": labor,
+        "supplies": supplies,
+        "robots": robots,
+        "smart": smart,
+        "management": mgmt,
+        "total": total,
+    }
 
-    base_choice = st.radio("Base scenario", ["Standard", "Advanced"], index=0, horizontal=True)
 
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        n_iter = st.slider("Simulations", 200, 3000, 1000, 100)
-    with c2:
-        prod_cv = st.slider("Productivity variability (±%)", 0, 30, 15) / 100.0
-    with c3:
-        dens_cv = st.slider("Fixture density variability (±%)", 0, 40, 0) / 100.0
+def generate_shifts(total_fte: float, pattern: str) -> Dict[str, float]:
+    if pattern == "24/7":
+        return {
+            "Morning (6–14)": round(total_fte * 0.40, 1),
+            "Afternoon (14–22)": round(total_fte * 0.35, 1),
+            "Night (22–06)": round(total_fte * 0.25, 1),
+        }
+    if pattern == "16 hours":
+        return {
+            "Day (6–14)": round(total_fte * 0.55, 1),
+            "Evening (14–22)": round(total_fte * 0.45, 1),
+        }
+    return {"Day (8–16)": round(total_fte, 1)}
 
-    run_mc = st.button("Run Monte Carlo", type="primary")
 
-    if run_mc:
-        # Pull Advanced settings from session if available
-        adv_service_map = st.session_state.get('adv_service_map', {})
-        adv_complex_map = st.session_state.get('adv_complex_map', {})
-        special_mult = st.session_state.get('adv_special_mult', 1.0)
-        adv_dens = st.session_state.get('adv_dens', {"toilet":10, "gaming":7, "desks":4})
-
-        ftes, budgets = run_monte_carlo_sydney(
-            df=df,
-            base_scenario=base_choice,
-            peak_days_per_week=peak_days_per_week,
-            prod_cv=prod_cv,
-            deep_cv=prod_cv*1.33,  # deep a bit more variable
-            dens_cv=dens_cv,
-            productivity_modifier=productivity_modifier,
-            weekly_hours_contract=weekly_hours_contract,
-            efficiency_factor=efficiency_factor,
-            default_service=default_service,
-            default_complex=default_complex,
-            n_iter=n_iter,
-            hourly_wage=hourly_wage,
-            include_benefits=include_benefits,
-            num_robots=num_robots,
-            smart_facility=smart_facility,
-            adv_service_map=adv_service_map,
-            adv_complex_map=adv_complex_map,
-            special_mult=special_mult,
-            dens_toilet=adv_dens.get('toilet', 10),
-            dens_gaming=adv_dens.get('gaming', 7),
-            dens_desks=adv_dens.get('desks', 4),
+# -----------------------------
+# UI Tabs
+# -----------------------------
+if uploaded is None:
+    st.info("👈 Upload crown_perth.csv to begin.")
+    with st.expander("Expected Columns (Perth)"):
+        st.markdown(
+            """
+            **Required:** `Package`, `Building`, `Location`, `SQM`  
+            **Preferred Perth fields:**  
+            - `Detailed Clean Frequency (# per week)Standard` → `freq_detailed`  
+            - `Maintenance Clean Frequency (# per week) Standard` → `freq_maintenance`  
+            **Alternative (if only one frequency provided):** `frequency_per_week`  
+            **Optional:** `Minimum Standards Reference` (→ `min_standards_ref`), `clean_type` (`Detailed`/`Maintenance`)
+            """
         )
-        p10, p50, p80, p90 = np.percentile(ftes, [10, 50, 80, 90])
-        b10, b50, b80, b90 = np.percentile(budgets, [10, 50, 80, 90])
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("FTE P50", f"{p50:.1f}")
-        m2.metric("FTE P10–P90", f"{p10:.1f} – {p90:.1f}")
-        m3.metric("Budget P50", f"${b50:,.0f}")
-        m4.metric("Budget P10–P90", f"${b10:,.0f} – ${b90:,.0f}")
-        st.caption(f"Suggested planning level: **P80** → {p80:.1f} FTE, budget ≈ ${b80:,.0f}")
-        fig_f = px.histogram(x=ftes, nbins=40, title="FTE Distribution")
-        st.plotly_chart(fig_f, use_container_width=True)
-        fig_b = px.histogram(x=budgets, nbins=40, title="Budget Distribution")
-        st.plotly_chart(fig_b, use_container_width=True)
 
-# =============================
-# Tabs
-# =============================
+else:
+    df = load_perth_csv(uploaded)
+    if df.empty:
+        st.stop()
 
+    # Tabs: Standard vs Advanced (Sydney parity)
+    tab_std, tab_adv = st.tabs(["📊 Standard Calculation", "🎯 Advanced Mode"]) 
+
+    # -------------------------
+    # STANDARD
+    # -------------------------
+    with tab_std:
+        st.caption("Area-based only (Sydney defaults). Maintenance uses base productivity (no frequency efficiency; same as Melbourne normal).")
+        if st.button("🧮 Calculate Standard FTE", type="primary"):
+            calc = df.copy()
+
+            # Determine which frequency setup is present
+            has_split = {"freq_detailed", "freq_maintenance"}.issubset(set(calc.columns))
+
+            # Compute hours per clean
+            if has_split:
+                # compute detailed & maintenance separately (with respective multipliers)
+                calc["weekly_hours"] = calc.apply(
+                    lambda r: (
+                        compute_weekly_hours(r.sqm, r.area_type, r.freq_detailed, "Detailed", cleantype_multipliers, None, apply_freq_efficiency=True)
+                        + compute_weekly_hours(r.sqm, r.area_type, r.freq_maintenance, "Maintenance", cleantype_multipliers, None, apply_freq_efficiency=False)
+                    ),
+                    axis=1,
+                )
+
+            else:
+                if "frequency_per_week" not in calc.columns:
+                    st.error("No frequency column found. Provide frequency_per_week or freq_detailed & freq_maintenance.")
+                    st.stop()
+
+                # Per-row: if Maintenance, do NOT apply frequency efficiency
+                def _hours_per_clean_row(r):
+                    apply_eff = True
+                    ct = str(r.get("clean_type", "")).strip().lower()
+                    if ct.startswith("maint"):
+                        apply_eff = False
+                    return area_hours_per_clean(r.sqm, r.area_type, r.frequency_per_week, apply_freq_efficiency=apply_eff)
+
+                calc["hours_per_clean"] = calc.apply(_hours_per_clean_row, axis=1)
+                # Standard mode: no Advanced item-time blending
+                if "clean_type" in calc.columns:
+                    calc["clean_type"] = calc["clean_type"].astype(str)
+                    calc["hours_per_clean"] *= calc["clean_type"].map(cleantype_multipliers).fillna(1.0)
+
+                calc["weekly_hours"] = calc["hours_per_clean"] * calc["frequency_per_week"]
+
+            # Productivity mod
+            calc["weekly_hours"] *= productivity_modifier
+
+
+            calc["fte_required"] = calc["weekly_hours"] / (weekly_hours_std * efficiency)
+            st.session_state.perth_std = calc
+
+        if "perth_std" in st.session_state:
+            res = st.session_state.perth_std
+                # ===== Inner tabs (Standard) =====
+            t_sum, t_pkg, t_bldg, t_area, t_budget = st.tabs(
+                ["Summary", "Package Analysis", "Building Analysis", "Area Type Analysis", "Budget"]
+            )
+
+            # ---------- Summary ----------
+            with t_sum:
+                c1, c2, c3, c4 = st.columns(4)
+                total_fte   = res["fte_required"].sum()
+                total_areas = len(res)
+                total_sqm   = res["sqm"].sum()
+                avg_freq = (
+                    res.get("frequency_per_week", pd.Series(dtype=float)).replace(0, np.nan).mean()
+                    if "frequency_per_week" in res.columns else
+                    (res.get("freq_detailed", 0) + res.get("freq_maintenance", 0)).replace(0, np.nan).mean()
+                )
+                c1.metric("Total FTE", f"{total_fte:.1f}")
+                c2.metric("Total Areas", f"{total_areas:,}")
+                c3.metric("Total Area (SQM)", f"{total_sqm:,.0f}")
+                c4.metric("Avg Freq/Week", f"{(avg_freq or 0):.1f}")
+
+                # Shift recommendations
+                st.subheader("👥 Shift Recommendations")
+                shifts = generate_shifts(total_fte, operational_pattern)
+                cols = st.columns(len(shifts))
+                for (label, val), col in zip(shifts.items(), cols):
+                    col.metric(label, f"{val:.1f} FTE")
+
+                # Top 10 areas by FTE
+                st.subheader("🔝 Top 10 Areas by FTE")
+                top = res.nlargest(10, "fte_required")[
+                    ["location", "package", "area_type", "sqm", "frequency_per_week", "fte_required"]
+                    if "frequency_per_week" in res.columns else
+                    ["location", "package", "area_type", "sqm", "fte_required"]
+                ].rename(columns={
+                    "location": "Location",
+                    "package": "Package",
+                    "area_type": "Area Type",
+                    "sqm": "SQM",
+                    "frequency_per_week": "Frequency/Week",
+                    "fte_required": "FTE Required",
+                })
+                if "Frequency/Week" in top.columns:
+                    top["Frequency/Week"] = top["Frequency/Week"].round(1)
+                top["SQM"] = top["SQM"].round(0).astype(int)
+                top["FTE Required"] = top["FTE Required"].round(2)
+                st.dataframe(top, use_container_width=True, hide_index=True)
+
+            # ---------- Package Analysis ----------
+            with t_pkg:
+                st.subheader("📦 Package Summary")
+                pkg = res.groupby("package").agg(
+                    Total_FTE=("fte_required", "sum"),
+                    Total_SQM=("sqm", "sum"),
+                    Areas=("location", "count"),
+                    Weekly_Hours=("weekly_hours", "sum"),
+                ).sort_values("Total_FTE", ascending=False)
+                st.dataframe(pkg, use_container_width=True)
+
+                col1, col2 = st.columns(2)
+                with col1:
+                    fig = go.Figure(data=[go.Pie(labels=pkg.index, values=pkg["Total_FTE"], hole=0.3)])
+                    fig.update_layout(title="FTE by Package", height=380)
+                    st.plotly_chart(fig, use_container_width=True)
+                with col2:
+                    fig_bar = px.bar(pkg.reset_index(), x="package", y="Areas",
+                                     title="Number of Areas by Package",
+                                     color="Total_FTE", color_continuous_scale="Blues")
+                    fig_bar.update_layout(height=380)
+                    st.plotly_chart(fig_bar, use_container_width=True)
+
+            # ---------- Building Analysis ----------
+            with t_bldg:
+                st.subheader("🏢 Building Analysis")
+                bldg = res.groupby("building").agg(
+                    Total_FTE=("fte_required", "sum"),
+                    Total_SQM=("sqm", "sum"),
+                    Areas=("location", "count"),
+                    Weekly_Hours=("weekly_hours", "sum"),
+                ).sort_values("Total_FTE", ascending=False)
+                st.dataframe(bldg, use_container_width=True)
+                fig_b = px.bar(bldg.reset_index(), x="building", y="Total_FTE",
+                               title="FTE Distribution by Building", color="Total_FTE",
+                               color_continuous_scale="Viridis", text="Total_FTE")
+                fig_b.update_traces(texttemplate='%{text:.1f}', textposition='outside')
+                fig_b.update_layout(height=500)
+                st.plotly_chart(fig_b, use_container_width=True)
+
+            # ---------- Area Type Analysis ----------
+            with t_area:
+                st.subheader("🏷️ Area Type Analysis")
+                types = res.groupby("area_type").agg(
+                    Total_FTE=("fte_required","sum"),
+                    Total_SQM=("sqm","sum"),
+                    Areas=("location","count"),
+                    Weekly_Hours=("weekly_hours","sum"),
+                ).sort_values("Total_FTE", ascending=False)
+                st.dataframe(types, use_container_width=True)
+
+                # Show base productivity table (for transparency; no advanced params in Standard)
+                st.markdown("**Base Productivity Rates (sqm/hour)**")
+                base_df = pd.DataFrame.from_dict(PRODUCTIVITY_RATES, orient="index", columns=["SQM/Hour"])
+                st.dataframe(base_df, use_container_width=True)
+
+                fig_t = px.treemap(types.reset_index(), path=["area_type"], values="Total_FTE",
+                                   title="FTE Distribution by Area Type", color="Total_FTE",
+                                   color_continuous_scale="RdYlGn_r")
+                fig_t.update_layout(height=500)
+                st.plotly_chart(fig_t, use_container_width=True)
+
+            # ---------- Budget ----------
+            with t_budget:
+                st.subheader("💰 Budget Analysis")
+                budget = calc_budget(total_fte, hourly_wage, include_benefits, num_robots, smart_facility)
+                b1, b2, b3 = st.columns(3)
+                b1.metric("Total Annual Budget", f"${budget['total']:,.0f}")
+                b2.metric("Labor Cost", f"${budget['labor']:,.0f}")
+                cpfte = budget['labor'] / total_fte if total_fte > 0 else 0
+                b3.metric("Cost per FTE", f"${cpfte:,.0f}")
+
+                # Breakdown
+                st.subheader("Budget Breakdown")
+                budget_df = pd.DataFrame({
+                    "Category": ["Labor", "Supplies", "Robots", "Smart Systems", "Management"],
+                    "Annual Cost": [budget["labor"], budget["supplies"], budget["robots"], budget["smart"], budget["management"]],
+                })
+                budget_df["Percentage"] = (budget_df["Annual Cost"] / budget["total"] * 100).round(1)
+
+                cL, cR = st.columns([2, 1])
+                with cL:
+                    bf = px.bar(budget_df, x="Category", y="Annual Cost",
+                                title="Annual Budget by Category", text="Annual Cost",
+                                color="Annual Cost", color_continuous_scale="RdYlGn_r")
+                    bf.update_traces(texttemplate='$%{text:,.0f}', textposition='outside')
+                    bf.update_layout(height=400)
+                    st.plotly_chart(bf, use_container_width=True)
+                with cR:
+                    st.dataframe(budget_df.style.format({'Annual Cost': '${:,.0f}', 'Percentage': '{:.1f}%'}),
+                                 use_container_width=True, hide_index=True)
+
+                # 5-year projection (3% p.a. growth)
+                st.subheader("📊 5-Year Budget Projection")
+                years = [f"Year {i}" for i in range(1, 6)]
+                projections = [budget["total"] * ((1 + 0.03) ** (i - 1)) for i in range(1, 6)]
+                proj_df = pd.DataFrame({"Year": years, "Projected Budget": projections})
+                fig_proj = px.line(proj_df, x="Year", y="Projected Budget",
+                                   title="5-Year Budget Projection (3% Annual Growth)", markers=True)
+                fig_proj.update_traces(text=[f"${p:,.0f}" for p in projections],
+                                       textposition="top center", mode="lines+markers+text")
+                fig_proj.update_layout(height=400)
+                st.plotly_chart(fig_proj, use_container_width=True)
+
+
+            adv_params = st.session_state.get("perth_adv_params", {})
+            if adv_params:
+                svc_df = pd.DataFrame.from_dict(adv_params.get("package_service_levels", {}), orient="index", columns=["Service Level"]) 
+                cx_df = pd.DataFrame.from_dict(adv_params.get("package_complexity", {}), orient="index", columns=["Complexity"]) 
+                st.dataframe(pd.concat([svc_df, cx_df], axis=1), use_container_width=True)
+
+            
+    with tab_adv:
+        st.caption("Hybrid area + item model with package service levels, complexity, and special conditions.")
+
+        # --- Controls ---
+        packages = df["package"].dropna().astype(str).unique().tolist()
+        st.subheader("📦 Package Service & Complexity")
+        colL, colR = st.columns(2)
+        pkg_service, pkg_complex = {}, {}
+        for i, p in enumerate(sorted(packages)):
+            with (colL if i % 2 == 0 else colR):
+                st.markdown(f"**{p}**")
+                pkg_service[p] = st.selectbox("Service Level", list(SERVICE_LEVELS.keys()), index=1, key=f"svc_{p}")
+                pkg_complex[p] = st.selectbox("Complexity", list(COMPLEXITY_FACTORS.keys()), index=1, key=f"cx_{p}")
+
+        st.subheader("🔧 Fixture Density (Sydney defaults)")
+        c1, c2, c3 = st.columns(3)
+        fx_toilet = c1.number_input("Toilet: fixtures / 100 sqm", 5, 20, SYD_DEFAULT_FIXTURE_DENSITY["toilet_fixtures_per_100sqm"])
+        fx_gaming = c2.number_input("Gaming: machines / 100 sqm", 3, 15, SYD_DEFAULT_FIXTURE_DENSITY["gaming_machines_per_100sqm"])
+        fx_desks  = c3.number_input("Office: desks / 100 sqm",     2, 10, SYD_DEFAULT_FIXTURE_DENSITY["desks_per_100sqm"])
+
+        st.subheader("⚡ Special Conditions")
+        s1, s2, s3 = st.columns(3)
+        specials = {
+            "high_traffic":        s1.checkbox("High Traffic (+15%)"),
+            "food_service":        s1.checkbox("Food Service (+20%)"),
+            "medical_grade":       s2.checkbox("Medical Grade (+30%)"),
+            "automated_equipment": s2.checkbox("Automated Equipment (-20%)"),
+            "difficult_access":    s3.checkbox("Difficult Access (+10%)"),
+            "green_cleaning":      s3.checkbox("Green Cleaning (+5%)"),
+        }
+
+        st.markdown("---")
+        if st.button("🎯 Calculate Advanced FTE", type="primary", key="btn_adv"):
+            adv = {
+                "package_service_levels": pkg_service,
+                "package_complexity":     pkg_complex,
+                "toilet_fixtures_per_100sqm": fx_toilet,
+                "gaming_machines_per_100sqm": fx_gaming,
+                "desks_per_100sqm":          fx_desks,
+                "special_conditions":     specials,
+            }
+
+            calc = df.copy()
+            has_split = {"freq_detailed", "freq_maintenance"}.issubset(set(calc.columns))
+
+            if has_split:
+                calc["weekly_hours"] = calc.apply(
+                    lambda r: (
+                        compute_weekly_hours(r.sqm, r.area_type, r.freq_detailed, "Detailed", cleantype_multipliers, None, apply_freq_efficiency=True)
+                        + compute_weekly_hours(r.sqm, r.area_type, r.freq_maintenance, "Maintenance", cleantype_multipliers, None, apply_freq_efficiency=False)
+                    ),
+                    axis=1,
+                )
+            else:
+                if "frequency_per_week" not in calc.columns:
+                    st.error("No frequency column found. Provide frequency_per_week or freq_detailed & freq_maintenance.")
+                    st.stop()
+
+                def _adv_hours_per_clean_row(r):
+                    apply_eff = True
+                    ct = str(r.get("clean_type", "")).strip().lower()
+                    if ct.startswith("maint"):
+                        apply_eff = False
+                    area_h = area_hours_per_clean(r.sqm, r.area_type, r.frequency_per_week, apply_freq_efficiency=apply_eff)
+                    item_h = add_item_time(r.area_type, r.sqm, adv)  # Advanced adds item-time
+                    hours_per_clean = area_h * 0.4 + item_h * 0.6
+                    if "clean_type" in calc.columns:
+                        hours_per_clean *= cleantype_multipliers.get(str(r.get("clean_type","")).strip().title(), 1.0)
+                    return hours_per_clean
+
+                calc["hours_per_clean"] = calc.apply(_adv_hours_per_clean_row, axis=1)
+                calc["weekly_hours"]    = calc["hours_per_clean"] * calc["frequency_per_week"]
+
+            # Apply global modifiers + FTE
+            calc["weekly_hours"] *= productivity_modifier
+            calc["fte_required"] = calc["weekly_hours"] / (weekly_hours_std * efficiency)
+
+            # ✅ Save under ADV keys
+            st.session_state.perth_adv = calc
+            st.session_state.perth_adv_params = adv
+
+        # ===== Render 5 tabs (Advanced) if available =====
+        if "perth_adv" in st.session_state:
+            res = st.session_state.perth_adv
+            adv_params = st.session_state.get("perth_adv_params", {})
+
+            t_sum, t_pkg, t_bldg, t_area, t_budget = st.tabs(
+                ["Summary", "Package Analysis", "Building Analysis", "Area Type Analysis", "Budget"]
+            )
+
+            # ---------- Summary ----------
+            with t_sum:
+                c1, c2, c3, c4 = st.columns(4)
+                total_fte   = res["fte_required"].sum()
+                total_areas = len(res)
+                total_sqm   = res["sqm"].sum()
+                avg_freq = (
+                    res.get("frequency_per_week", pd.Series(dtype=float)).replace(0, np.nan).mean()
+                    if "frequency_per_week" in res.columns else
+                    (res.get("freq_detailed", 0) + res.get("freq_maintenance", 0)).replace(0, np.nan).mean()
+                )
+                c1.metric("Total FTE", f"{total_fte:.1f}")
+                c2.metric("Total Areas", f"{total_areas:,}")
+                c3.metric("Total Area (SQM)", f"{total_sqm:,.0f}")
+                c4.metric("Avg Freq/Week", f"{(avg_freq or 0):.1f}")
+
+                st.subheader("👥 Shift Recommendations")
+                shifts = generate_shifts(total_fte, operational_pattern)
+                cols = st.columns(len(shifts))
+                for (label, val), col in zip(shifts.items(), cols):
+                    col.metric(label, f"{val:.1f} FTE")
+
+                # Show selected Advanced params for traceability
+                if adv_params:
+                    st.subheader("🎯 Advanced Parameters (Applied)")
+                    d1, d2 = st.columns(2)
+                    with d1:
+                        if adv_params.get("package_service_levels"):
+                            svc_df = pd.DataFrame.from_dict(adv_params["package_service_levels"], orient="index", columns=["Service Level"])
+                            st.dataframe(svc_df, use_container_width=True)
+                    with d2:
+                        if adv_params.get("package_complexity"):
+                            cx_df = pd.DataFrame.from_dict(adv_params["package_complexity"], orient="index", columns=["Complexity"])
+                            st.dataframe(cx_df, use_container_width=True)
+
+            # ---------- Package Analysis ----------
+            with t_pkg:
+                st.subheader("📦 Package Summary")
+                pkg = res.groupby("package").agg(
+                    Total_FTE=("fte_required", "sum"),
+                    Total_SQM=("sqm", "sum"),
+                    Areas=("location", "count"),
+                    Weekly_Hours=("weekly_hours", "sum"),
+                ).sort_values("Total_FTE", ascending=False)
+                st.dataframe(pkg, use_container_width=True)
+
+                col1, col2 = st.columns(2)
+                with col1:
+                    fig = go.Figure(data=[go.Pie(labels=pkg.index, values=pkg["Total_FTE"], hole=0.3)])
+                    fig.update_layout(title="FTE by Package", height=380)
+                    st.plotly_chart(fig, use_container_width=True)
+                with col2:
+                    fig_bar = px.bar(pkg.reset_index(), x="package", y="Areas",
+                                     title="Number of Areas by Package",
+                                     color="Total_FTE", color_continuous_scale="Blues")
+                    fig_bar.update_layout(height=380)
+                    st.plotly_chart(fig_bar, use_container_width=True)
+
+            # ---------- Building Analysis ----------
+            with t_bldg:
+                st.subheader("🏢 Building Analysis")
+                bldg = res.groupby("building").agg(
+                    Total_FTE=("fte_required", "sum"),
+                    Total_SQM=("sqm", "sum"),
+                    Areas=("location", "count"),
+                    Weekly_Hours=("weekly_hours", "sum"),
+                ).sort_values("Total_FTE", ascending=False)
+                st.dataframe(bldg, use_container_width=True)
+                fig_b = px.bar(bldg.reset_index(), x="building", y="Total_FTE",
+                               title="FTE Distribution by Building", color="Total_FTE",
+                               color_continuous_scale="Viridis", text="Total_FTE")
+                fig_b.update_traces(texttemplate='%{text:.1f}', textposition='outside')
+                fig_b.update_layout(height=500)
+                st.plotly_chart(fig_b, use_container_width=True)
+
+            # ---------- Area Type Analysis ----------
+            with t_area:
+                st.subheader("🏷️ Area Type Analysis")
+                types = res.groupby("area_type").agg(
+                    Total_FTE=("fte_required","sum"),
+                    Total_SQM=("sqm","sum"),
+                    Areas=("location","count"),
+                    Weekly_Hours=("weekly_hours","sum"),
+                ).sort_values("Total_FTE", ascending=False)
+                st.dataframe(types, use_container_width=True)
+
+                st.markdown("**Base Productivity Rates (sqm/hour)**")
+                base_df = pd.DataFrame.from_dict(PRODUCTIVITY_RATES, orient="index", columns=["SQM/Hour"])
+                st.dataframe(base_df, use_container_width=True)
+
+                fig_t = px.treemap(types.reset_index(), path=["area_type"], values="Total_FTE",
+                                   title="FTE Distribution by Area Type", color="Total_FTE",
+                                   color_continuous_scale="RdYlGn_r")
+                fig_t.update_layout(height=500)
+                st.plotly_chart(fig_t, use_container_width=True)
+
+            # ---------- Budget ----------
+            with t_budget:
+                st.subheader("💰 Budget Analysis")
+                budget = calc_budget(total_fte, hourly_wage, include_benefits, num_robots, smart_facility)
+                b1, b2, b3 = st.columns(3)
+                b1.metric("Total Annual Budget", f"${budget['total']:,.0f}")
+                b2.metric("Labor Cost", f"${budget['labor']:,.0f}")
+                cpfte = budget['labor'] / total_fte if total_fte > 0 else 0
+                b3.metric("Cost per FTE", f"${cpfte:,.0f}")
+
+                st.subheader("Budget Breakdown")
+                budget_df = pd.DataFrame({
+                    "Category": ["Labor", "Supplies", "Robots", "Smart Systems", "Management"],
+                    "Annual Cost": [budget["labor"], budget["supplies"], budget["robots"], budget["smart"], budget["management"]],
+                })
+                budget_df["Percentage"] = (budget_df["Annual Cost"] / budget["total"] * 100).round(1)
+
+                cL, cR = st.columns([2, 1])
+                with cL:
+                    bf = px.bar(budget_df, x="Category", y="Annual Cost",
+                                title="Annual Budget by Category", text="Annual Cost",
+                                color="Annual Cost", color_continuous_scale="RdYlGn_r")
+                    bf.update_traces(texttemplate='$%{text:,.0f}', textposition='outside')
+                    bf.update_layout(height=400)
+                    st.plotly_chart(bf, use_container_width=True)
+                with cR:
+                    st.dataframe(budget_df.style.format({'Annual Cost': '${:,.0f}', 'Percentage': '{:.1f}%'}),
+                                 use_container_width=True, hide_index=True)
+
+                # 5-year projection (3% p.a. growth)
+                st.subheader("📊 5-Year Budget Projection")
+                years = [f"Year {i}" for i in range(1, 6)]
+                projections = [budget["total"] * ((1 + 0.03) ** (i - 1)) for i in range(1, 6)]
+                proj_df = pd.DataFrame({"Year": years, "Projected Budget": projections})
+                fig_proj = px.line(proj_df, x="Year", y="Projected Budget",
+                                   title="5-Year Budget Projection (3% Annual Growth)", markers=True)
+                fig_proj.update_traces(text=[f"${p:,.0f}" for p in projections],
+                                       textposition="top center", mode="lines+markers+text")
+                fig_proj.update_layout(height=400)
+                st.plotly_chart(fig_proj, use_container_width=True)
+
+    
